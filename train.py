@@ -22,6 +22,9 @@ For more examples:
     python train.py --help
 """
 
+import csv
+import hashlib
+import json
 import sys
 import os
 
@@ -118,9 +121,54 @@ class RLConfig:
         self.n_episodes = train_cfg.get('n_episodes', 10)
         self.max_steps = train_cfg.get('max_steps', None)
         self.greedy = train_cfg.get('greedy', 0.05)
+        self.greedy_end = train_cfg.get('greedy_end', 0.05)
+        if not 0 <= float(self.greedy_end) <= float(self.greedy):
+            raise ValueError(
+                'training.greedy_end must be between 0 and training.greedy'
+            )
 
         # Substitute {seed} placeholders in all configuration values
         self._substitute_seed_placeholders()
+
+        # Experiment identity keeps controlled runs isolated even when they
+        # deliberately share the same random seed.
+        experiment_cfg = config_dict.get('experiment', {})
+        self.experiment_id = str(
+            experiment_cfg.get('id', f'seed_{self.seed}')
+        )
+        self.experiment_title = str(
+            experiment_cfg.get('title', self.experiment_id)
+        )
+
+        # Historical actor migration is intentionally separate from ordinary
+        # checkpoint resume.  A transfer run starts with a fresh critic,
+        # optimizer state, replay buffer, and counters.
+        transfer_cfg = config_dict.get('transfer', {})
+        self.transfer_enabled = bool(transfer_cfg.get('enabled', False))
+        self.transfer_actor_checkpoint = transfer_cfg.get('actor_checkpoint')
+        self.transfer_reward_critic_checkpoint = transfer_cfg.get(
+            'reward_critic_checkpoint'
+        )
+        self.transfer_old_observation_size = int(
+            transfer_cfg.get('old_observation_size', 57)
+        )
+        self.transfer_copy_action_indices = tuple(
+            int(index) for index in transfer_cfg.get('copy_action_indices', [0])
+        )
+        self.transfer_report_path = str(
+            transfer_cfg.get(
+                'report_path',
+                f'pilot_reports/initialization_{self.experiment_id}.json',
+            )
+        )
+        if self.transfer_enabled and not self.transfer_actor_checkpoint:
+            raise ValueError(
+                'transfer.enabled=true requires transfer.actor_checkpoint'
+            )
+        if self.transfer_enabled and self.load_model:
+            raise ValueError(
+                'Actor transfer and training.load_model cannot be enabled together'
+            )
 
         # Simulation Configuration
         sim_cfg = config_dict.get('simulation', {})
@@ -146,11 +194,21 @@ class RLConfig:
             'validate_generated_lattice', True
         )
 
+        # Optional regional-constraint contract.  Parsing here catches vector,
+        # budget, and preview-usage errors before Elegant is launched; the
+        # wrapper later resolves and validates the requested lattice location.
+        from rl_framework.constraint_region import parse_constraint_spec
+        self.optimization_config = dict(config_dict.get('optimization', {}))
+        self.constraint_spec = parse_constraint_spec(self.optimization_config)
+        self.optimization_mode = self.constraint_spec.mode
+
         # Replay Buffer Configuration
         buffer_cfg = config_dict.get('buffer', {})
         self.load_buffer_bool = buffer_cfg.get('load_buffer_bool', False)
         self.load_buffer_filepath = buffer_cfg.get('load_buffer_filepath', 'DDPG_bigbeamline_buffer.pkl')
         self.save_buffer_filepath = buffer_cfg.get('save_buffer_filepath', 'rbBig_beamline_original.pkl')
+        if self.transfer_enabled and self.load_buffer_bool:
+            raise ValueError('Actor transfer requires a fresh replay buffer')
 
         # Agent Configuration (DDPG)
         agent_cfg = config_dict.get('agent', {})
@@ -165,6 +223,39 @@ class RLConfig:
         self.log_interval = agent_cfg.get('log_interval', 100)
         self.eval_interval = agent_cfg.get('eval_interval', 1000)
         self.convert = agent_cfg.get('convert', True)
+        self.lagrangian_config = dict(agent_cfg.get('lagrangian', {}))
+        if self.constraint_spec.enabled:
+            if self.lagrangian_config.get("staged"):
+                from lk6_v5.staged import configured_failure_handling, configured_transmission_floor
+                configured_transmission_floor(self.lagrangian_config["staged"])
+                configured_failure_handling(self.lagrangian_config["staged"])
+            self.lagrangian_config.setdefault(
+                'budgets', list(self.constraint_spec.budgets)
+            )
+            self.lagrangian_config.setdefault(
+                'cost_discount', self.constraint_spec.cost_discount
+            )
+        protection_cfg = dict(agent_cfg.get('actor_protection', {}))
+        self.actor_protection = {
+            'enabled': bool(protection_cfg.get('enabled', False)),
+            'critic_only_updates': int(
+                protection_cfg.get('critic_only_updates', 0)
+            ),
+            'reduced_lr_updates': int(
+                protection_cfg.get('reduced_lr_updates', 0)
+            ),
+            'reduced_lr_scale': float(
+                protection_cfg.get('reduced_lr_scale', 1.0)
+            ),
+        }
+        if (
+            self.actor_protection['enabled']
+            and not (self.transfer_enabled or self.load_model)
+        ):
+            raise ValueError(
+                'agent.actor_protection is reserved for transferred actors or '
+                'a checkpoint resumed from a transferred run'
+            )
 
         # Logging Configuration
         log_cfg = config_dict.get('logging', {})
@@ -173,6 +264,10 @@ class RLConfig:
         self.tb_file_name = log_cfg.get('tb_file_name', 'big_beamline_original')
         self.logger_file_name = log_cfg.get('logger_file_name', 'big_beamline_original.csv')
         self.save_model_file_name = log_cfg.get('save_model_file_name', '')
+        self.constraint_diagnostics_path = log_cfg.get(
+            'constraint_diagnostics_path',
+            f'constraint_diagnostics_{self.seed}',
+        )
         self.headers = tuple(log_cfg.get('headers', [
             'reward', 'initial_number_of_particles', 'number_of_particles',
             'done', 'itteration', 'current_element', 'dict_vars'
@@ -227,14 +322,34 @@ class RLConfig:
         from rl_framework.Environment import ACCElegantEnvironment
         from rl_framework.Utils import setLogger
 
-        # Set up loggers first
-        logger_obj, file_handler = setLogger(
-            self.load_model,
-            self.logger_file_name,
-            self.headers
-        )
+        environment_class = ACCElegantEnvironment
+        environment_options = {}
+        headers = self.headers
+        append = self.load_model
+        if self.constraint_spec.enabled:
+            from lk6_v5.environment import ConstraintRegionEnvironment
+            environment_class = ConstraintRegionEnvironment
+            staged = self.lagrangian_config.get("staged") or {}
+            sampling = staged.get("bunch_sampling") or {}
+            if not isinstance(sampling, dict):
+                raise ValueError("staged.bunch_sampling must be an object")
+            environment_options = {
+                'optimization_config': self.optimization_config,
+                'constraint_log_dir': self.constraint_diagnostics_path,
+                'constraint_run_id': self.experiment_id,
+                'randomize_bunch_on_reset': sampling.get("randomize_on_reset", False),
+            }
+            log_path = Path(self.logger_file_name)
+            append = self.load_model and log_path.exists() and log_path.stat().st_size > 0
+            if append:
+                # Resume with the old CSV's schema so rows never shift columns.
+                with log_path.open(newline="") as stream:
+                    headers = tuple(next(csv.reader(stream)))
+            else:
+                headers = tuple(dict.fromkeys(headers + environment_class.TERMINAL_LOG_FIELDS))
+        logger_obj, file_handler = setLogger(append, self.logger_file_name, headers)
 
-        env = ACCElegantEnvironment(
+        env = environment_class(
             stage=self.stage,
             n_bins=self.n_bins,
             init_num_particles=self.init_num_particles,
@@ -254,7 +369,8 @@ class RLConfig:
             override_dynamic_command=self.override_dynamic_command,
             overridden_command=self.overridden_command,
             results_path=self.results_path,
-            seed=self.seed
+            seed=self.seed,
+            **environment_options,
         )
 
         # Set max_steps dynamically from environment if not specified
@@ -268,6 +384,11 @@ class RLConfig:
         from rl_framework.Agents.DDPG import DDPGAgent
 
         if self.agent_type == "DDPG":
+            if self.constraint_spec.enabled:
+                raise ValueError(
+                    "optimization.mode='lagrangian' requires "
+                    "agent.agent_type='DDPGLagrangian'"
+                )
             agent = DDPGAgent(
                 env=env,
                 alpha=self.alpha,
@@ -283,12 +404,114 @@ class RLConfig:
                 exp=self.tb_file_name,
                 load=self.load_model,
                 load_tag=self.load_model_tag,
-                convert=self.convert
+                convert=self.convert,
+                experiment_id=self.experiment_id,
+                experiment_title=self.experiment_title,
+                actor_protection=self.actor_protection,
+                replay_buffer_path=self.save_buffer_filepath,
+            )
+        elif self.agent_type == "DDPGLagrangian":
+            if not self.constraint_spec.enabled:
+                raise ValueError(
+                    "DDPGLagrangian requires optimization.mode='lagrangian'"
+                )
+            from lk6_v5.rl import DDPGLagrangianAgent
+            agent_class = DDPGLagrangianAgent
+            if self.lagrangian_config.get("staged"):
+                if self.transfer_enabled and self.lagrangian_config["staged"].get("reference_actor_settings_file"):
+                    raise ValueError("Choose either historical weight transfer or reference settings initialization")
+                from lk6_v5.staged import StagedLagrangianAgent
+                agent_class = StagedLagrangianAgent
+            agent = agent_class(
+                env=env,
+                alpha=self.alpha,
+                beta=self.beta,
+                batch_size=self.batch_size,
+                gamma=self.gamma,
+                tau=self.tau,
+                max_size=self.max_size,
+                noise_type=self.noise_type,
+                log_interval=self.log_interval,
+                eval_interval=self.eval_interval,
+                seed=self.seed,
+                exp=self.tb_file_name,
+                load=self.load_model,
+                load_tag=self.load_model_tag,
+                convert=self.convert,
+                experiment_id=self.experiment_id,
+                experiment_title=self.experiment_title,
+                actor_protection=self.actor_protection,
+                replay_buffer_path=self.save_buffer_filepath,
+                lagrangian_config=self.lagrangian_config,
             )
         else:
             raise ValueError(f"Unsupported agent type: {self.agent_type}")
         
         return agent
+
+    def initialize_agent_for_experiment(self, agent):
+        """Apply historical actor transfer or record the random baseline."""
+        from rl_framework.actor_transfer import (
+            record_random_initialization,
+            transfer_actor_checkpoint,
+        )
+
+        initial_actor_path = os.path.join(
+            agent.models_dir, 'ddpg_actor_initial.pth'
+        )
+        reference_file = getattr(agent, "reference_actor_settings_file", None)
+        if reference_file is not None:
+            path = Path(reference_file)
+            report = dict(initialization="reference_initialized_actor", reference=str(path),
+                          reference_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                          controllable_decisions=agent.env.constraint_layout.total_controllable_decisions)
+            Path(initial_actor_path).parent.mkdir(parents=True, exist_ok=True)
+            agent._atomic_torch_save(agent.actor.state_dict(), initial_actor_path)
+            report_path = Path(self.transfer_report_path)
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(json.dumps(report, indent=2) + "\n")
+        elif self.transfer_enabled:
+            report = transfer_actor_checkpoint(
+                self.transfer_actor_checkpoint,
+                agent.actor,
+                agent.actor_target,
+                old_observation_size=self.transfer_old_observation_size,
+                copy_action_indices=self.transfer_copy_action_indices,
+                report_path=self.transfer_report_path,
+                initial_actor_path=initial_actor_path,
+            )
+            if (
+                self.agent_type == 'DDPGLagrangian'
+                and self.transfer_reward_critic_checkpoint
+            ):
+                from lk6_v5.warm_start import transfer_reward_critic_checkpoint
+                report['reward_critic_transfer'] = transfer_reward_critic_checkpoint(
+                    self.transfer_reward_critic_checkpoint,
+                    agent.critic,
+                    agent.critic_target,
+                    old_observation_size=self.transfer_old_observation_size,
+                )
+                # The actor-transfer helper already created the report; update
+                # it atomically with the separately verified critic migration.
+                report_path = Path(self.transfer_report_path)
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(
+                    json.dumps(report, indent=2, sort_keys=True) + '\n'
+                )
+            logger.info(
+                'Transferred historical actor for %s; equivalence error %.3e',
+                self.experiment_id,
+                report['max_abs_equivalence_error'],
+            )
+        else:
+            report = record_random_initialization(
+                agent.actor,
+                agent.actor_target,
+                report_path=self.transfer_report_path,
+                initial_actor_path=initial_actor_path,
+            )
+            logger.info('Recorded random actor baseline for %s', self.experiment_id)
+        return report
 
     def load_buffer(self, agent):
         """Load the requested replay buffer or fail with an actionable error."""
@@ -323,12 +546,17 @@ class RLConfig:
 
     def train(self, agent, env):
         """Run training with the current configuration"""
-        logger.info(f"Starting training for {self.n_episodes} episodes...")
+        logger.info(
+            "Training toward cumulative episode %s (currently at %s)...",
+            self.n_episodes,
+            agent.episodes,
+        )
         
         scores = agent.train(
             n_episodes=self.n_episodes,
             max_steps=self.max_steps,
-            greedy=self.greedy
+            greedy=self.greedy,
+            greedy_end=self.greedy_end,
         )
         
         logger.info("Training completed")
@@ -346,8 +574,12 @@ class RLConfig:
         config_str += "RL CONFIGURATION\n"
         config_str += "=" * 80 + "\n"
         config_str += f"  Agent Type: {self.agent_type}\n"
+        config_str += f"  Experiment: {self.experiment_title} ({self.experiment_id})\n"
         config_str += f"  Device: {self.device}\n"
         config_str += f"  Training Episodes: {self.n_episodes}\n"
+        config_str += (
+            f"  Exploration Noise: {self.greedy} -> {self.greedy_end}\n"
+        )
         config_str += f"  Max Steps per Episode: {self.max_steps}\n"
         config_str += f"  Learning Rates: Actor={self.alpha}, Critic={self.beta}\n"
         config_str += f"  Batch Size: {self.batch_size}\n"
@@ -361,10 +593,24 @@ class RLConfig:
         config_str += f"  Results Path: {self.results_path}\n"
         config_str += f"  TensorBoard Log: {self.tb_file_name}\n"
         
-        if self.load_model:
+        if self.transfer_enabled:
+            config_str += (
+                "  Initialization: historical actor transfer "
+                f"({self.transfer_actor_checkpoint})\n"
+            )
+            if self.actor_protection['enabled']:
+                config_str += (
+                    "  Actor Protection: "
+                    f"{self.actor_protection['critic_only_updates']} critic-only updates, "
+                    f"then {self.actor_protection['reduced_lr_updates']} updates at "
+                    f"{self.actor_protection['reduced_lr_scale']:.3g}x actor LR\n"
+                )
+            else:
+                config_str += "  Actor Protection: disabled\n"
+        elif self.load_model:
             config_str += f"  Load Model: True (warm start, tag={self.load_model_tag})\n"
         else:
-            config_str += f"  Load Model: False (train from scratch)\n"
+            config_str += "  Initialization: random actor\n"
         
         if self.load_buffer_bool:
             config_str += f"  Load Buffer: True (from {self.load_buffer_filepath})\n"
@@ -435,6 +681,9 @@ def main():
 
         # Execute based on mode
         if args.mode == "train":
+            if config.transfer_enabled or not config.load_model:
+                config.initialize_agent_for_experiment(agent)
+
             # Load buffer if warm starting
             if config.load_buffer_bool:
                 config.load_buffer(agent)
@@ -455,6 +704,8 @@ def main():
             logger.info("Training workflow completed successfully!")
 
         elif args.mode == "evaluate":
+            if config.constraint_spec.enabled:
+                agent.checkpoint_evaluation_only = True
             # Load pre-trained weights
             config.load_agent_weights(agent)
 

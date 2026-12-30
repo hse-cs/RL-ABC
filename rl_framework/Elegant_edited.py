@@ -40,12 +40,19 @@ import pandas as pd
 
 from .Elegant import ElegantWrapper as _OriginalElegantWrapper
 from .Utils import (
+    add_constraint_watch_point,
     add_final_watch_point,
     add_watch_points,
     change_initial_content,
     parse_lattice_file,
     remove_watch_points,
     validate_with_elegant,
+)
+from .constraint_region import (
+    ConstraintSpec,
+    parse_constraint_spec,
+    resolve_constraint_layout,
+    survivor_particle_optics,
 )
 
 
@@ -57,10 +64,22 @@ class ElegantWrapper(_OriginalElegantWrapper):
 
     _VALIDATED_LATTICES = set()
 
-    def __init__(self, *args, validate_generated_lattice=True, **kwargs):
+    def __init__(
+        self,
+        *args,
+        validate_generated_lattice=True,
+        optimization_config=None,
+        **kwargs,
+    ):
+        # Set the specification before the original constructor calls our
+        # overridden lattice preprocessing method.
+        self.constraint_spec = parse_constraint_spec(optimization_config)
         elegant_path = kwargs.get("elegant_path", "")
         rpn_defns = kwargs.get("sddsPath", "") or None
         super().__init__(*args, **kwargs)
+        self.constraint_layout = resolve_constraint_layout(
+            self.graph, self.constraint_spec
+        )
         if validate_generated_lattice:
             executable = os.path.join(str(elegant_path), "elegant")
             source_key = (
@@ -151,10 +170,10 @@ class ElegantWrapper(_OriginalElegantWrapper):
 
     def _preprocess_lattice_file(self):
         """Preprocess a seed-local copy without mutating the source lattice."""
-        work_lattice = f"machine_work_{self.seed}.lte"
-        modified_lattice = f"modifide_machine_no_finalWP_{self.seed}.lte"
-        template_lattice = f"temp_modified_machine_{self.seed}.lte"
-        backup_lattice = f"unchanged_input_{self.seed}.lte"
+        work_lattice = self._artifact_path(f"machine_work_{self.seed}.lte")
+        modified_lattice = self._artifact_path(f"modifide_machine_no_finalWP_{self.seed}.lte")
+        template_lattice = self._artifact_path(f"temp_modified_machine_{self.seed}.lte")
+        backup_lattice = self._artifact_path(f"unchanged_input_{self.seed}.lte")
 
         shutil.copy2(self.input_file_path, work_lattice)
         remove_watch_points(work_lattice, backup_path=backup_lattice)
@@ -164,8 +183,23 @@ class ElegantWrapper(_OriginalElegantWrapper):
             results_path=self.results_path,
             beamline_name=self.beamline_name,
         )
+        final_watch_input = modified_lattice
+        if self.constraint_spec.enabled:
+            constraint_lattice = self._artifact_path(
+                f"constraint_machine_{self.seed}.lte"
+            )
+            add_constraint_watch_point(
+                modified_lattice,
+                constraint_lattice,
+                self.beamline_name,
+                self.constraint_spec.target_element,
+                self.constraint_spec.target_occurrence,
+                self.constraint_spec.target_watch_name,
+                self.results_path,
+            )
+            final_watch_input = constraint_lattice
         add_final_watch_point(
-            modified_lattice,
+            final_watch_input,
             self.output_file,
             self.beamline_name,
             results_path=self.results_path,
@@ -189,10 +223,107 @@ class ElegantWrapper(_OriginalElegantWrapper):
         graph = process_lte_file_to_graph(self.output_file, self.beamline_name)
         for node in graph:
             if str(node.get("type", "")).upper() == "WATCH":
-                self.chronolgical_order_watch_points.append(node["name"])
+                # The dedicated target WATCH is written on every Elegant run,
+                # but it is not an environment state boundary.  Excluding it
+                # keeps the original control-to-observation alignment intact.
+                if node["name"] != self.constraint_spec.target_watch_name:
+                    self.chronolgical_order_watch_points.append(node["name"])
             if node.get("controllable") or node.get("controllable_parameters"):
                 self.chroneological_order_controllable_vars.append(node["name"])
         return graph
+
+    def read_constraint_optics(self) -> dict:
+        """Measure survivor optics at the dedicated constraint WATCH.
+
+        The same method is used for diagnostic previews and the authoritative
+        boundary value.  Callers decide whether the result is allowed to enter
+        learning.  Invalid measurements return structured reasons rather than
+        fabricated Twiss values.
+        """
+
+        spec: ConstraintSpec = self.constraint_spec
+        if not spec.enabled:
+            return {
+                "available": False,
+                "optics_valid": False,
+                "optics": None,
+                "number_of_particles": None,
+                "reason": "constraints_disabled",
+            }
+        watch = str(spec.target_watch_name)
+        path = self._result_file(f"{watch}.sdds")
+        if not os.path.isfile(path):
+            return {
+                "available": False,
+                "optics_valid": False,
+                "optics": None,
+                "number_of_particles": None,
+                "reason": "missing_constraint_watch_file",
+            }
+        try:
+            command = [
+                self._sdds_tool("sdds2stream"), path,
+                "-columns=x,xp,y,yp,p",
+            ]
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=True, timeout=60
+            )
+            if not result.stdout.strip():
+                raise ValueError("insufficient_survivors:0")
+            particles = np.loadtxt(StringIO(result.stdout), ndmin=2)
+            count = len(particles) if particles.size else 0
+            if count < spec.minimum_surviving_particles:
+                raise ValueError(
+                    f"insufficient_survivors:{count}:"
+                    f"minimum={spec.minimum_surviving_particles}"
+                )
+
+            # Reuse the endpoint covariance convention already validated in
+            # this project, then independently compare it with SDDS output.
+            calculated, conditions, _, _ = survivor_particle_optics(
+                particles,
+                corrected=spec.corrected,
+                max_condition=spec.max_covariance_condition,
+            )
+            table = self.analyze_watch_particles(
+                watch_point=watch,
+                output_file=f"{watch}_beam_analyzed.sdds",
+            )
+            if len(table) != 1:
+                raise ValueError("ambiguous_sdds_pages")
+            columns = (
+                ["alphacx", "betacx", "alphacy", "betacy"]
+                if spec.corrected
+                else ["alphax", "betax", "alphay", "betay"]
+            )
+            measured = np.asarray([table.iloc[0][column] for column in columns], dtype=float)
+            if measured.shape != (4,) or not np.isfinite(measured).all():
+                raise ValueError("invalid_optics_columns")
+            if not np.allclose(calculated, measured, rtol=2e-5, atol=2e-7):
+                raise ValueError("sdds_covariance_disagreement")
+            return {
+                "available": True,
+                "optics_valid": True,
+                "optics": measured.tolist(),
+                "number_of_particles": count,
+                "covariance_condition": conditions,
+                "sdds_columns": columns,
+                "reason": None,
+            }
+        except (
+            ValueError,
+            KeyError,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as exc:
+            return {
+                "available": True,
+                "optics_valid": False,
+                "optics": None,
+                "number_of_particles": locals().get("count"),
+                "reason": str(exc),
+            }
 
     def _sdds_tool(self, name: str) -> str:
         """Return the executable path using the wrapper's configured SDDS path."""

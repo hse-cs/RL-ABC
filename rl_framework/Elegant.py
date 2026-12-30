@@ -42,7 +42,7 @@ hv.extension("bokeh")
 
 
 class ElegantWrapper:
-    def __init__(self, input_beamline_file, input_beam_file, beamline_name, output_beamline_file='updated_machine.lte', elegant_path= "", sddsPath= "", results_path= "results/", elegant_input_filename='elegant_input.lte', overrid_dynmaic_commnad= False, overrideen_command= " ", seed=0, n_bins=5, reset_specific_keys_bool=False, reset_keys=None):
+    def __init__(self, input_beamline_file, input_beam_file, beamline_name, output_beamline_file='updated_machine.lte', elegant_path= "", sddsPath= "", results_path= "results/", elegant_input_filename='elegant_input.lte', overrid_dynmaic_commnad= False, overrideen_command= " ", seed=0, n_bins=5, reset_specific_keys_bool=False, reset_keys=None, validate_generated_lattice=True, artifact_dir=None):
         self.overrid_dynmaic_commnad= overrid_dynmaic_commnad #set to true only when you want to override the dynamic command
         self.seed = int(seed)
         self.n_bins = int(n_bins)
@@ -56,8 +56,14 @@ class ElegantWrapper:
         self.input_beam_file = input_beam_file
         self.output_file = output_beamline_file
         self.beamline_name = beamline_name
-        self.results_path = results_path #
-        self.observs_dir = f"observs_{self.seed}"
+        # Several legacy readers append filenames directly.  Normalize once so
+        # absolute and relative result directories both retain a separator.
+        self.results_path = os.path.join(str(results_path), "")
+        self.validate_generated_lattice = bool(validate_generated_lattice)
+        self.artifact_dir = os.path.abspath(artifact_dir) if artifact_dir is not None else None
+        if self.artifact_dir is not None:
+            os.makedirs(self.artifact_dir, exist_ok=True)
+        self.observs_dir = self._artifact_path(f"observs_{self.seed}")
         self.wtach_points = []
         self.wtach_points, self.formatted_lattice, self.variables = self._preprocess_lattice_file()
         self.dict_variables = {}
@@ -167,12 +173,16 @@ class ElegantWrapper:
         return df
 
 
+    def _artifact_path(self, name):
+        directory = getattr(self, 'artifact_dir', None)
+        return os.path.join(directory, name) if directory is not None else name
+
     def _preprocess_lattice_file(self):
         """Preprocesses the lattice file by adding watch points and modifying initial content."""
-        work_lattice = f"machine_work_{self.seed}.lte"
-        modifide_lattice = f"modifide_machine_no_finalWP_{self.seed}.lte"
-        temp_modified_lattice = f"temp_modified_machine_{self.seed}.lte"
-        unchanged_input = f"unchanged_input_{self.seed}.lte"
+        work_lattice = self._artifact_path(f"machine_work_{self.seed}.lte")
+        modifide_lattice = self._artifact_path(f"modifide_machine_no_finalWP_{self.seed}.lte")
+        temp_modified_lattice = self._artifact_path(f"temp_modified_machine_{self.seed}.lte")
+        unchanged_input = self._artifact_path(f"unchanged_input_{self.seed}.lte")
 
         # Copy shared machine.lte so parallel seed jobs do not mutate it in place
         shutil.copy2(self.input_file_path, work_lattice)
@@ -317,6 +327,7 @@ class ElegantWrapper:
                 cwd=tracking_dir,
                 capture_output=True,
                 text=True,
+                timeout=120,
             )
             if result.returncode == 0:
                 self.last_elegant_error = None
@@ -410,7 +421,7 @@ class ElegantWrapper:
             self.errors[self.itteration] = error
         data = StringIO(output)
         observation_df = pd.read_csv(data, names=['x', 'xp', 'y', 'yp', 't', 'p', 'dt', 'particleID'], sep=r'\s+')
-        observation_df.to_csv(f"sdds_output_{self.seed}.csv", index=False)
+        observation_df.to_csv(self._artifact_path(f"sdds_output_{self.seed}.csv"), index=False)
         reward = len(observation_df)
         self.num_particles = reward
         self.graph = process_lte_file_to_graph(self.output_file, self.beamline_name)
@@ -460,7 +471,7 @@ class ElegantWrapper:
             self.errors[self.itteration] = error
         data = StringIO(output)
         observation_df = pd.read_csv(data, names=['x', 'xp', 'y', 'yp', 't', 'p', 'dt', 'particleID'], sep=r'\s+')
-        observation_df.to_csv(f"sdds_output_{self.seed}.csv", index=False)
+        observation_df.to_csv(self._artifact_path(f"sdds_output_{self.seed}.csv"), index=False)
         reward = len(observation_df)
         self.num_particles = reward
         self.graph = process_lte_file_to_graph(self.output_file, self.beamline_name)

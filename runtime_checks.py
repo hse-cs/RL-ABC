@@ -91,6 +91,8 @@ def validate_runtime_config(config: Any, project_dir: Path) -> Dict[str, Path]:
 
     elegant_path = str(config.elegant_path).strip()
     required_tools = ["sdds2stream", "sddsquery", "sddsprocess"]
+    if getattr(config, "optimization_mode", "reward_only") == "lagrangian":
+        required_tools.append("sddsanalyzebeam")
     if not config.override_dynamic_command:
         required_tools.insert(0, "elegant")
 

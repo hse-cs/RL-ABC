@@ -215,6 +215,11 @@ Examples:
 
     # Training Arguments
     parser.add_argument(
+        "--transfer.enabled",
+        type=lambda x: x.lower() == "true",
+        help="Apply warm-start weights when building a fresh learner",
+    )
+    parser.add_argument(
         "--training.n_episodes",
         type=int,
         help="Number of training episodes",
@@ -252,6 +257,12 @@ Examples:
     )
 
     # Agent Arguments
+    parser.add_argument(
+        "--agent.agent_type",
+        type=str,
+        choices=["DDPG", "DDPGLagrangian"],
+        help="Custom agent implementation",
+    )
     parser.add_argument(
         "--agent.alpha",
         type=float,

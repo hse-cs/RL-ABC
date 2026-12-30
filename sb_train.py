@@ -201,6 +201,12 @@ def make_env(cfg: dict, seed: int, algo_tag: str = "sb") -> ACCElegantEnvironmen
     DDPG, SAC, and TD3 runs at the same seed write to separate files and never
     overwrite each other.
     """
+    if str(cfg.get("optimization", {}).get("mode", "reward_only")).lower() == "lagrangian":
+        raise ValueError(
+            "Constraint-region costs are supported by the custom "
+            "DDPGLagrangian agent in train.py, not by the Stable-Baselines "
+            "environment adapter."
+        )
     platform_cfg = cfg.get("platform", {})
     sim_cfg = cfg.get("simulation", {})
     env_cfg = cfg.get("environment", {})

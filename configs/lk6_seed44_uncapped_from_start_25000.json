@@ -1,0 +1,169 @@
+{
+  "experiment": {
+    "id": "lk6_seed44_uncapped_from_start_25000",
+    "title": "Seed-44 paired from-start uncapped replication, historical bands"
+  },
+  "platform": {
+    "os_type": "darwin",
+    "elegant_path": "",
+    "sdds_path": "defns.rpn"
+  },
+  "transfer": {
+    "enabled": true,
+    "actor_checkpoint": "checkpoints/ddpg_actor_best.pth",
+    "reward_critic_checkpoint": "checkpoints/ddpg_checkpoint_last.pth",
+    "old_observation_size": 59,
+    "copy_action_indices": [
+      0
+    ],
+    "report_path": "initialization_report.json"
+  },
+  "simulation": {
+    "override_dynamic_command": false,
+    "input_beamline_file": "machine_full_nextcloud.lte",
+    "input_beam_file": "track_full_nextcloud",
+    "output_beamline_file": "updated_{seed}.lte",
+    "elegant_input_filename": "elegant_{seed}.lte",
+    "beamline_name": "machine"
+  },
+  "environment": {
+    "n_bins": 5,
+    "init_num_particles": 1000,
+    "set_initial_particles": true,
+    "validate_generated_lattice": true,
+    "reset_specific_keys_bool": true,
+    "reset_keys": [
+      "HKICK",
+      "VKICK",
+      "FSE"
+    ]
+  },
+  "optimization": {
+    "mode": "lagrangian",
+    "measurement_location": {
+      "element": "LK6",
+      "occurrence": 1,
+      "side": "after"
+    },
+    "constraint_region": {
+      "size_in_controllable_decisions": 0
+    },
+    "observation_features": {
+      "include_normalized_distance": true,
+      "include_active_flag": true
+    },
+    "optics_constraints": {
+      "keys": [
+        "alphax",
+        "betax",
+        "alphay",
+        "betay"
+      ],
+      "targets": [
+        -0.101508,
+        4.90185,
+        -0.52017,
+        1.20299
+      ],
+      "tolerances": [
+        0.05,
+        0.2450925,
+        0.05,
+        0.0601495
+      ],
+      "minimum_surviving_particles": 200,
+      "corrected": true,
+      "max_covariance_condition": 10000000000,
+      "coordinate_convention": "dispersion_corrected_survivor_covariance"
+    },
+    "cost": {
+      "learning_signal": "legacy_log_hinge",
+      "budgets": null,
+      "invalid_sentinel": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "discount": 1
+    },
+    "preview": {
+      "enabled": true,
+      "usage": "logging_diagnostics_only"
+    }
+  },
+  "training": {
+    "seed": 44,
+    "cpu": true,
+    "load_model": false,
+    "load_model_tag": "last",
+    "n_episodes": 25000,
+    "greedy": 0.005,
+    "greedy_end": 0.002
+  },
+  "buffer": {
+    "load_buffer_bool": false,
+    "load_buffer_filepath": "replay_buffer.pkl",
+    "save_buffer_filepath": "replay_buffer.pkl"
+  },
+  "agent": {
+    "agent_type": "DDPGLagrangian",
+    "alpha": 1e-06,
+    "beta": 0.0001,
+    "batch_size": 128,
+    "gamma": 0.99,
+    "tau": 0.005,
+    "max_size": 100000,
+    "noise_type": "gaussian",
+    "log_interval": 100,
+    "eval_interval": 100,
+    "convert": true,
+    "lagrangian": {
+      "cost_learning_rate": 0.0003,
+      "dual_learning_rate": 5e-05,
+      "initial_multiplier": 0.01,
+      "lambda_max": null,
+      "staged": {
+        "minimum_transmission_particles": 200,
+        "minimum_transmission_percent": 20,
+        "transmission_weight": 0,
+        "dual_batch_episodes": 10,
+        "dual_reset_batch_on_failure": false,
+        "bunch_sampling": {
+          "randomize_on_reset": true,
+          "fixed_bunch_seed": 44,
+          "fixed_seed_episodes": 100,
+          "selection_seeds": [
+            42,
+            101,
+            211,
+            307
+          ],
+          "holdout_seeds": [
+            700001001,
+            700003003,
+            700009009
+          ]
+        },
+        "training_schedule": {
+          "critic_start_fraction": 0,
+          "critic_min_replay_transitions": null,
+          "actor_start_fraction": 0
+        },
+        "failure_handling": "filter_only",
+        "full_actor_from_start": true,
+        "actor_freeze_episodes": 200
+      }
+    }
+  },
+  "logging": {
+    "results_path": "results_44/",
+    "constraint_diagnostics_path": "constraint_diagnostics",
+    "tb_file_name": "lk6_seed44_uncapped_from_start_25000",
+    "logger_file_name": "environment_steps.csv"
+  },
+  "device": {
+    "use_gpu": false,
+    "use_mps": false
+  }
+}

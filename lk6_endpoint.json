@@ -1,0 +1,19 @@
+{
+  "watch": "final_WP",
+  "location": "LK6, 0.113 m after the septum-line end",
+  "keys": ["alphax", "betax", "alphay", "betay"],
+  "target": [-0.101508, 4.90185, -0.52017, 1.20299],
+  "tolerance": [0.05, 0.2450925, 0.05, 0.0601495],
+  "tolerance_status": "PROVISIONAL research thresholds; not approved machine acceptance",
+  "corrected": true,
+  "min_survivors": 200,
+  "max_covariance_condition": 10000000000.0,
+  "confidence": 0.95,
+  "bootstrap_replicates": 256,
+  "transmission_floor_fraction": 0.90,
+  "training_particles": 1000,
+  "training_seed": 2,
+  "validation_particles": 5000,
+  "validation_seeds": [101, 211, 307],
+  "validation_bootstrap_replicates": 2000
+}

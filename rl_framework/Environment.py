@@ -2,7 +2,7 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 from sklearn.preprocessing import StandardScaler
-from rl_framework.Utils import compute_covariance_matrix_mean, reset_specific_keys, setLogger, create_feature_matrix, configure_initial_particles, create_seeded_tracking_file, nn_observation_size
+from rl_framework.Utils import compute_covariance_matrix_mean, reset_specific_keys, setLogger, create_feature_matrix, configure_initial_particles, create_seeded_tracking_file, nn_observation_size, set_elegant_bunch_seed
 from rl_framework.Utils_magnet_actions import (
     ACTION_CHANNEL_INDEX,
     normalize_reset_keys,
@@ -33,6 +33,7 @@ class ACCElegantEnvironment(gym.Env):
         self.override_dynamic_command= override_dynamic_command
         self.overridden_command= overridden_command
         self.seed = int(seed)
+        self.bunch_seed = self.seed
         self.input_file_path = input_beamline_file
         self.base_input_beam_file = input_beam_file
         self.output_file = output_beamline_file
@@ -198,6 +199,9 @@ class ACCElegantEnvironment(gym.Env):
             error_file.write(message)
 
     def _make_wrapper(self):
+        storage_options = {}
+        if getattr(self, 'episode_artifact_dir', None) is not None:
+            storage_options['artifact_dir'] = str(self.episode_artifact_dir)
         return ElegantWrapper(
             self.input_file_path,
             self.input_beam_file,
@@ -214,6 +218,7 @@ class ACCElegantEnvironment(gym.Env):
             reset_specific_keys_bool=self.reset_specific_keys_bool,
             reset_keys=self.reset_keys,
             validate_generated_lattice=self.validate_generated_lattice,
+            **storage_options,
         )
 
     def _run_reset_simulation(self):
@@ -237,6 +242,8 @@ class ACCElegantEnvironment(gym.Env):
                 )
                 if observations is None:
                     raise RuntimeError("get_results returned None observation on reset")
+                if reward <= 0:
+                    raise RuntimeError("No particles measured at the reset watch point")
                 return observations, reward
             except Exception as exc:
                 last_error = str(exc)
@@ -278,6 +285,11 @@ class ACCElegantEnvironment(gym.Env):
                 self.results_path,
                 self.seed
             )
+            self.bunch_seed = self.seed
+        bunch_seed = (options or {}).get("bunch_seed", self.seed)
+        if bunch_seed != self.bunch_seed or "bunch_seed" in (options or {}):
+            set_elegant_bunch_seed(self.input_beam_file + ".ele", bunch_seed)
+            self.bunch_seed = bunch_seed
         sdds2stream_path = os.path.join(self.elegantPath, "sdds2stream")
         self.initial_number_of_particles, beam_mode, beam_path = configure_initial_particles(
             self.input_beam_file + ".ele",
@@ -311,9 +323,8 @@ class ACCElegantEnvironment(gym.Env):
         self.actions_ = np.zeros((len(self.variables),))
         observations, reward = self._run_reset_simulation()
 
-        if reward != 0:
-            self.initial_reward = reward
-            self.number_of_particle_prev = self.initial_reward
+        self.initial_reward = reward
+        self.number_of_particle_prev = reward
 
         self.observation_shape = self._observation_dim()
         self.observation = self._validated_observation(observations, "reset")
@@ -503,7 +514,7 @@ class ACCElegantEnvironment(gym.Env):
         return previous_Actions
 
 
-    def _log_episode(self, info):
+    def _log_episode(self, info, extra_fields=None):
         """Log the episode information."""
         ep_info = {
             'reward': info["reward"],
@@ -514,6 +525,9 @@ class ACCElegantEnvironment(gym.Env):
             'initial_number_of_particles': info["initial_number_of_particles"],
             'number_of_particles': info["number_of_particles"]
         }
+        if extra_fields is not None:
+            ep_info.update(extra_fields)
+            ep_info = {key: ep_info.get(key) for key in self.logger.fieldnames}
         self.logger.writerow(ep_info)
         self.file_handler.flush()
 

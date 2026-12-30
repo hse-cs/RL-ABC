@@ -1,0 +1,162 @@
+{
+  "experiment": {
+    "id": "lk6_cr_warmstart_seed42",
+    "title": "LK6 regional DDPG-Lagrangian continuation, seed 42"
+  },
+  "platform": {
+    "os_type": "darwin",
+    "elegant_path": "",
+    "sdds_path": "defns.rpn"
+  },
+  "transfer": {
+    "enabled": false,
+    "actor_checkpoint": null,
+    "reward_critic_checkpoint": null,
+    "old_observation_size": 59,
+    "copy_action_indices": [
+      0
+    ],
+    "report_path": "campaigns/lk6_cr_warmstart_seed42/initialization_report.json"
+  },
+  "simulation": {
+    "override_dynamic_command": false,
+    "overridden_command": "srun -n 2 Pelegant",
+    "input_beamline_file": "machine_full_nextcloud.lte",
+    "input_beam_file": "track_full_nextcloud",
+    "output_beamline_file": "campaigns/lk6_cr_warmstart_seed42/updated_{seed}.lte",
+    "beamline_name": "machine",
+    "elegant_input_filename": "campaigns/lk6_cr_warmstart_seed42/elegant_{seed}.lte"
+  },
+  "environment": {
+    "stage": null,
+    "n_bins": 5,
+    "reset_specific_keys_bool": true,
+    "reset_keys": [
+      "HKICK",
+      "VKICK",
+      "FSE"
+    ],
+    "init_num_particles": 1000,
+    "set_initial_particles": true,
+    "validate_generated_lattice": true
+  },
+  "optimization": {
+    "mode": "lagrangian",
+    "measurement_location": {
+      "element": "LK6",
+      "occurrence": 1,
+      "side": "after"
+    },
+    "constraint_region": {
+      "size_in_controllable_decisions": 5
+    },
+    "observation_features": {
+      "include_normalized_distance": true,
+      "include_active_flag": true
+    },
+    "optics_constraints": {
+      "keys": [
+        "alphax",
+        "betax",
+        "alphay",
+        "betay"
+      ],
+      "targets": [
+        -0.101508,
+        4.90185,
+        -0.52017,
+        1.20299
+      ],
+      "tolerances": [
+        0.05,
+        0.2450925,
+        0.05,
+        0.0601495
+      ],
+      "minimum_surviving_particles": 200,
+      "corrected": true,
+      "max_covariance_condition": 10000000000.0,
+      "coordinate_convention": "dispersion_corrected_survivor_covariance"
+    },
+    "cost": {
+      "learning_signal": "normalized_absolute_error",
+      "budgets": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "invalid_sentinel": [
+        10.0,
+        10.0,
+        10.0,
+        10.0
+      ],
+      "discount": 1.0
+    },
+    "preview": {
+      "enabled": true,
+      "usage": "logging_diagnostics_only"
+    }
+  },
+  "training": {
+    "seed": 42,
+    "cpu": true,
+    "load_model": true,
+    "load_model_tag": "last",
+    "n_episodes": 1000,
+    "max_steps": null,
+    "greedy": 0.001,
+    "greedy_end": 0.0005
+  },
+  "buffer": {
+    "load_buffer_bool": true,
+    "load_buffer_filepath": "campaigns/lk6_cr_warmstart_seed42/replay_buffer.pkl",
+    "save_buffer_filepath": "campaigns/lk6_cr_warmstart_seed42/replay_buffer.pkl"
+  },
+  "agent": {
+    "agent_type": "DDPGLagrangian",
+    "alpha": 1e-05,
+    "beta": 0.0001,
+    "batch_size": 128,
+    "gamma": 0.99,
+    "tau": 0.005,
+    "max_size": 1000000,
+    "noise_type": "gaussian",
+    "log_interval": 100,
+    "eval_interval": 50,
+    "convert": true,
+    "actor_protection": {
+      "enabled": true,
+      "critic_only_updates": 1200,
+      "reduced_lr_updates": 600,
+      "reduced_lr_scale": 0.1
+    },
+    "lagrangian": {
+      "cost_learning_rate": 0.0003,
+      "dual_learning_rate": 0.001,
+      "initial_multiplier": 0.1,
+      "lambda_max": 30.0
+    }
+  },
+  "logging": {
+    "results_path": "campaigns/lk6_cr_warmstart_seed42/results_{seed}/",
+    "constraint_diagnostics_path": "campaigns/lk6_cr_warmstart_seed42/constraint_diagnostics",
+    "tb_file_name": "lk6_cr_warmstart_seed42",
+    "logger_file_name": "campaigns/lk6_cr_warmstart_seed42/environment_steps.csv",
+    "save_model_file_name": "",
+    "headers": [
+      "reward",
+      "initial_number_of_particles",
+      "number_of_particles",
+      "done",
+      "itteration",
+      "current_element",
+      "dict_vars"
+    ]
+  },
+  "device": {
+    "use_gpu": false,
+    "use_mps": false
+  }
+}

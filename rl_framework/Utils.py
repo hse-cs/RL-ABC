@@ -136,12 +136,22 @@ def update_random_seed_in_ele(input_beam_file, seed):
         with open(ele_file_path, "r") as f:
             content = f.read()
 
-        updated_content = re.sub(
+        updated_content, replacements = re.subn(
             r"(\s*random_number_seed\s*=\s*)\d+",
             rf"\g<1>{int(seed)}",
             content,
             flags=re.IGNORECASE
         )
+        if not replacements:
+            updated_content, replacements = re.subn(
+                r"(&run_setup\b)",
+                rf"\g<1>\n    random_number_seed = {int(seed)},",
+                content,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if not replacements:
+                raise ValueError("Tracking file has no run_setup command for random seed")
 
         with open(ele_file_path, "w") as f:
             f.write(updated_content)
@@ -150,7 +160,28 @@ def update_random_seed_in_ele(input_beam_file, seed):
         print(f"Error updating random seed in {ele_file_path}: {e}")
 
 
-def create_seeded_tracking_file(input_beam_file, elegant_input_filename, results_path, seed):
+def set_elegant_bunch_seed(tracking_file, seed):
+    """Set the active run_setup seed in the generated tracking file."""
+    if type(seed) is not int or not 0 <= seed < 2**31:
+        raise ValueError("An Elegant bunch seed must be a nonnegative 32-bit integer")
+    path = Path(tracking_file)
+    content = path.read_text()
+    pattern = r"(?im)^(\s*&run_setup\b)(.*?)(^\s*&end\b)"
+    setup = list(re.finditer(pattern, content, re.DOTALL))
+    if len(setup) != 1:
+        raise ValueError(f"{path} must have exactly one active &run_setup block")
+    block = setup[0]
+    body = block[2]
+    seed_pattern = r"(?im)^(\s*random_number_seed\s*=\s*)[^,\s&!]+"
+    body, replacements = re.subn(seed_pattern, rf"\g<1>{seed}", body)
+    if replacements > 1:
+        raise ValueError(f"{path} has duplicate active random_number_seed values")
+    if not replacements:
+        body = f"\n    random_number_seed = {seed}," + body
+    path.write_text(content[:block.start(2)] + body + content[block.end(2):])
+
+
+def create_seeded_tracking_file(input_beam_file, elegant_input_filename, results_path, seed, output_stem=None):
     """
     Creates a seed-specific copy of the tracking .ele file and updates:
     - lattice filename
@@ -162,7 +193,7 @@ def create_seeded_tracking_file(input_beam_file, elegant_input_filename, results
     """
     input_beam_file = _normalize_ele_stem(input_beam_file)
     source_ele_path = f"{input_beam_file}.ele"
-    seeded_input_beam_file = f"{input_beam_file}_{seed}"
+    seeded_input_beam_file = str(output_stem) if output_stem is not None else f"{input_beam_file}_{seed}"
     seeded_ele_path = f"{seeded_input_beam_file}.ele"
 
     if not os.path.exists(source_ele_path):
@@ -1974,6 +2005,85 @@ def add_final_watch_point(
     target_statement = next(
         statement
         for statement in statements
+        if statement.name and statement.name.casefold() == str(beamline_name).casefold()
+    )
+    replacement = _render_line_statement(
+        target_statement.name, tokens, target_statement.raw
+    )
+    output_content = _replace_statement(
+        statements, str(beamline_name), replacement, prefix=prefix
+    )
+    Path(output_file).write_text(output_content)
+    validate_lattice_structure(output_file, str(beamline_name))
+
+
+def add_constraint_watch_point(
+    input_file,
+    output_file,
+    beamline_name,
+    target_element,
+    target_occurrence,
+    watch_name,
+    results_path,
+):
+    """Insert one coordinate WATCH immediately after a selected occurrence.
+
+    ``add_watch_points`` has already flattened the selected LINE when this
+    function is called.  We nevertheless use the structural parser instead of
+    string replacement, so comments or similarly named elements cannot be
+    changed accidentally.  Reapplying the same request is idempotent.
+    """
+
+    content = Path(input_file).read_text()
+    statements, definitions = _definition_table(content)
+    target_line = definitions.get(str(beamline_name).casefold())
+    if target_line is None or target_line.element_type != "LINE":
+        raise LatticeParseError(f"LINE {beamline_name!r} was not found")
+    occurrence = int(target_occurrence)
+    if occurrence < 1:
+        raise ValueError("target_occurrence must be a positive integer")
+
+    items = _parse_line_items(target_line.rhs)
+    matches = [
+        index for index, item in enumerate(items)
+        if item.name.casefold() == str(target_element).casefold()
+    ]
+    if len(matches) < occurrence:
+        raise LatticeParseError(
+            f"Target {target_element!r} occurrence {occurrence} was not found "
+            f"in LINE {beamline_name!r}; found {len(matches)}"
+        )
+    target_index = matches[occurrence - 1]
+    existing_watch_indices = [
+        index for index, item in enumerate(items)
+        if item.name.casefold() == str(watch_name).casefold()
+    ]
+    if existing_watch_indices:
+        if existing_watch_indices != [target_index + 1]:
+            raise LatticeValidationError(
+                f"WATCH {watch_name!r} exists but is not immediately after the "
+                "configured target occurrence"
+            )
+        tokens = [item.raw.strip() for item in items]
+    else:
+        tokens = [item.raw.strip() for item in items]
+        tokens.insert(target_index + 1, str(watch_name))
+
+    watch_definition = definitions.get(str(watch_name).casefold())
+    prefix = ""
+    if watch_definition is None:
+        results_prefix = str(results_path)
+        if results_prefix and not results_prefix.endswith(("/", "\\")):
+            results_prefix += "/"
+        prefix = (
+            f'{watch_name}: WATCH, filename="{results_prefix}{watch_name}.sdds", '
+            "mode=coord\n"
+        )
+    elif watch_definition.element_type != "WATCH":
+        raise LatticeParseError(f"{watch_name!r} exists but is not a WATCH element")
+
+    target_statement = next(
+        statement for statement in statements
         if statement.name and statement.name.casefold() == str(beamline_name).casefold()
     )
     replacement = _render_line_statement(
